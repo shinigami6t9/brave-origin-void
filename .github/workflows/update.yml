@@ -1,0 +1,110 @@
+name: Build Brave Origin XBPS repository
+
+on:
+  schedule:
+    # Check four times per day. GitHub may delay scheduled runs during busy periods.
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and publish even when the upstream version is unchanged
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: brave-origin-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+    outputs:
+      changed: ${{ steps.compare.outputs.changed }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v6
+
+      - name: Read Brave's official Origin release version
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(curl --fail --silent --show-error --location \
+            https://versions.brave.com/latest/origin-release-linux-x64.version \
+            | tr -d '[:space:]')"
+          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "Unexpected version response: $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Brave Origin stable release: $version"
+
+      - name: Compare with the published repository version
+        id: compare
+        shell: bash
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+          UPSTREAM_VERSION: ${{ steps.release.outputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          published_version=""
+          if [[ -n "${BASE_URL:-}" ]]; then
+            published_version="$(curl --fail --silent --show-error --location \
+              "${BASE_URL%/}/version.txt" 2>/dev/null || true)"
+            published_version="$(printf '%s' "$published_version" | tr -d '[:space:]')"
+          fi
+
+          echo "Published version: ${published_version:-<none>}"
+          echo "Upstream version:  $UPSTREAM_VERSION"
+
+          if [[ "${FORCE:-false}" == "true" || "$UPSTREAM_VERSION" != "$published_version" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "A build and publish are required."
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date; skipping the build."
+          fi
+
+      - name: Build and sign the XBPS repository
+        if: steps.compare.outputs.changed == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          XBPS_PRIVATE_KEY_B64: ${{ secrets.XBPS_PRIVATE_KEY_B64 }}
+          XBPS_SIGNEDBY: Brave Origin Void repository
+        run: ./scripts/build-repository.sh
+
+      - name: Upload the Pages site
+        if: steps.compare.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: ./site
+          include-hidden-files: true
+
+  deploy:
+    if: needs.build.outputs.changed == 'true'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+      actions: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy XBPS repository to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
