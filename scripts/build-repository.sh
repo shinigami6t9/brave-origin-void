@@ -77,16 +77,36 @@ package_arch="$(dpkg-deb -f "$WORK_DIR/brave-origin.deb" Architecture)"
 
 dpkg-deb --extract "$WORK_DIR/brave-origin.deb" "$WORK_DIR/payload"
 
-# Check the package layout rather than publishing a broken or empty archive.
-[[ -x "$WORK_DIR/payload/usr/bin/brave-origin" ]] || {
-    echo "The upstream DEB is missing /usr/bin/brave-origin." >&2; exit 1;
+
+# Validate the actual layout of the official Brave Origin DEB.
+BRAVE_DIR="$WORK_DIR/payload/opt/brave.com/brave-origin"
+STABLE_LAUNCHER="$WORK_DIR/payload/usr/bin/brave-origin-stable"
+
+[[ -x "$BRAVE_DIR/brave" ]] || {
+    echo "Missing Brave Origin browser binary." >&2
+    exit 1
 }
-[[ -x "$WORK_DIR/payload/opt/brave.com/brave-origin/brave" ]] || {
-    echo "The upstream DEB is missing the Brave Origin browser binary." >&2; exit 1;
+
+[[ -x "$BRAVE_DIR/brave-origin" ]] || {
+    echo "Missing Brave Origin launcher under /opt." >&2
+    exit 1
 }
-[[ -f "$WORK_DIR/payload/opt/brave.com/brave-origin/chrome-sandbox" ]] || {
-    echo "The upstream DEB is missing chrome-sandbox." >&2; exit 1;
+
+[[ -f "$BRAVE_DIR/chrome-sandbox" ]] || {
+    echo "Missing chrome-sandbox." >&2
+    exit 1
 }
+
+[[ -e "$STABLE_LAUNCHER" || -L "$STABLE_LAUNCHER" ]] || {
+    echo "Missing upstream brave-origin-stable launcher." >&2
+    exit 1
+}
+
+# Provide the generic command expected by Void Linux users.
+mkdir -p "$WORK_DIR/payload/usr/bin"
+ln -sfn brave-origin-stable \
+    "$WORK_DIR/payload/usr/bin/brave-origin"
+
 
 # Package files must be root-owned. Ensure the Chromium sandbox retains its
 # required set-user-ID mode after extraction/repackaging.
