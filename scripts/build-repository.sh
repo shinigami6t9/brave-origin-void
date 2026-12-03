@@ -117,7 +117,7 @@ sudo chmod 4755 "$WORK_DIR/payload/opt/brave.com/brave-origin/chrome-sandbox"
 # directory; the DEB payload is copied as-is, preserving Brave's launcher,
 # desktop entry, icons, policies and bundled libraries.
 cd "$REPO_DIR"
-"$XBPS_CREATE" \
+sudo "$XBPS_CREATE" \
     --architecture "$ARCH" \
     --pkgver "brave-origin-${VERSION}_1" \
     --desc "Minimalist browser from Brave" \
@@ -133,6 +133,9 @@ if [[ "${#package_files[@]}" -ne 1 ]]; then
     exit 1
 fi
 package_file="${package_files[0]}"
+
+# Return the package archive to the Actions user for indexing and publishing.
+sudo chown "$(id -u):$(id -g)" "$package_file"
 
 # Register the package first so the repository has an index. Then initialize
 # its signing metadata and create the package's detached signature. XBPS keeps
