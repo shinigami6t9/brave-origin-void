@@ -84,7 +84,7 @@ jobs:
           VERSION: ${{ steps.release.outputs.version }}
           XBPS_PRIVATE_KEY_B64: ${{ secrets.XBPS_PRIVATE_KEY_B64 }}
           XBPS_SIGNEDBY: Brave Origin Void repository
-        run: ./scripts/build-repository.sh
+        run: bash ./scripts/build-repository.sh
 
       - name: Upload the Pages site
         if: steps.compare.outputs.changed == 'true'
