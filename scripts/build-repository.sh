@@ -31,7 +31,13 @@ sudo apt-get install --yes --no-install-recommends ca-certificates curl dpkg xz-
 
 # XBPS accepts PEM-encoded RSA keys. Keep the private key outside the site
 # directory so it can never be uploaded to GitHub Pages.
-printf '%s' "$XBPS_PRIVATE_KEY_B64" | base64 --decode > "$KEY_FILE"
+if ! printf '%s' "$XBPS_PRIVATE_KEY_B64" \
+    | tr -d '[:space:]' \
+    | base64 --decode > "$KEY_FILE"; then
+    echo "ERROR: Invalid XBPS_PRIVATE_KEY_B64 secret." >&2
+    echo "Generate it using: base64 < xbps-private.pem | tr -d '\\n'" >&2
+    exit 1
+fi
 chmod 600 "$KEY_FILE"
 if ! grep -q -- 'BEGIN RSA PRIVATE KEY\|BEGIN PRIVATE KEY' "$KEY_FILE"; then
     echo "The signing secret does not decode to a PEM private key." >&2
