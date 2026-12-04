@@ -9,63 +9,72 @@ if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
     exit 1
 fi
 
-readonly ARCH="x86_64"
-readonly DEB_ARCH="amd64"
+readonly ARCH='x86_64'
+readonly DEB_ARCH='amd64'
+readonly PACKAGE_REVISION='2' # Bump from _1 to _2 for the XDEB packaging migration.
 readonly DEB_URL="https://github.com/brave/brave-browser/releases/download/v${VERSION}/brave-origin_${VERSION}_${DEB_ARCH}.deb"
-readonly XBPS_STATIC_URL="https://repo-default.voidlinux.org/static/xbps-static-latest.x86_64-musl.tar.xz"
-readonly DEPENDS="alsa-lib at-spi2-core cairo cups dbus expat glib gtk+3 libX11 libXcomposite libXdamage libXext libXfixes libXrandr libXScrnSaver libdrm libxcb libxkbcommon mesa nspr nss pango xdg-utils"
+readonly XBPS_STATIC_URL='https://repo-default.voidlinux.org/static/xbps-static-latest.x86_64-musl.tar.xz'
+readonly XDEB_URL='https://github.com/xdeb-org/xdeb/releases/latest/download/xdeb'
 readonly SIGNEDBY="${XBPS_SIGNEDBY:-Brave Origin Void repository}"
 readonly ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly SITE_DIR="$ROOT_DIR/site"
 readonly REPO_DIR="$SITE_DIR/repo"
 readonly WORK_DIR="${RUNNER_TEMP:-/tmp}/brave-origin-xbps-build"
 readonly KEY_FILE="$WORK_DIR/xbps-private.pem"
+readonly XDEB_ROOT="$WORK_DIR/xdeb-root"
+readonly XDEB_BIN_DIR="$WORK_DIR/xbps-bin"
+readonly POST_EXTRACT_HOOK="$ROOT_DIR/scripts/brave-origin-post-extract.sh"
 
 rm -rf "$WORK_DIR" "$SITE_DIR"
-mkdir -p "$WORK_DIR/xbps-static" "$WORK_DIR/payload" "$REPO_DIR"
+mkdir -p "$WORK_DIR/xbps-static" "$XDEB_BIN_DIR" "$XDEB_ROOT" "$REPO_DIR"
 
-# Install only the utilities required to unpack the official DEB and the
-# official Void static-XBPS tool bundle.
+# XDEB needs binutils (ar/objdump), tar, curl, xz, and Python 3 for its
+# package-layout conflict fixer. dpkg-deb is retained only to validate that
+# we fetched the expected upstream DEB before passing it to XDEB.
 sudo apt-get update
-sudo apt-get install --yes --no-install-recommends ca-certificates curl dpkg xz-utils
+sudo apt-get install --yes --no-install-recommends \
+    binutils ca-certificates curl dpkg openssl python3 tar xz-utils
 
-# XBPS accepts PEM-encoded RSA keys. Keep the private key outside the site
-# directory so it can never be uploaded to GitHub Pages.
+# Decode the existing repository signing key. It stays outside the Pages tree.
 if ! printf '%s' "$XBPS_PRIVATE_KEY_B64" \
     | tr -d '[:space:]' \
     | base64 --decode > "$KEY_FILE"; then
-    echo "ERROR: Invalid XBPS_PRIVATE_KEY_B64 secret." >&2
-    echo "Generate it using: base64 < xbps-private.pem | tr -d '\\n'" >&2
+    echo 'ERROR: Invalid XBPS_PRIVATE_KEY_B64 secret.' >&2
     exit 1
 fi
 chmod 600 "$KEY_FILE"
-if ! grep -q -- 'BEGIN RSA PRIVATE KEY\|BEGIN PRIVATE KEY' "$KEY_FILE"; then
-    echo "The signing secret does not decode to a PEM private key." >&2
+if ! openssl rsa -in "$KEY_FILE" -check -noout >/dev/null 2>&1; then
+    echo 'ERROR: XBPS_PRIVATE_KEY_B64 does not contain a valid PEM RSA private key.' >&2
     exit 1
 fi
 
-# Use Void's statically linked XBPS tools; no Void chroot or Chromium build is
-# required because Brave publishes a prebuilt DEB for this exact release.
+# XDEB invokes xbps-create and xbps-rindex itself. Supply Void's static XBPS
+# tools on PATH rather than building or bootstrapping a Void system on Actions.
 curl --fail --silent --show-error --location --retry 3 \
     "$XBPS_STATIC_URL" -o "$WORK_DIR/xbps-static.tar.xz"
 tar -xJf "$WORK_DIR/xbps-static.tar.xz" -C "$WORK_DIR/xbps-static"
-XBPS_CREATE="$(find "$WORK_DIR/xbps-static" \( -type f -o -type l \) -name xbps-create -print -quit)"
-XBPS_RINDEX="$(find "$WORK_DIR/xbps-static" \( -type f -o -type l \) -name xbps-rindex -print -quit)"
-XBPS_QUERY="$(find "$WORK_DIR/xbps-static" \( -type f -o -type l \) -name xbps-query -print -quit)"
-if [[ -z "$XBPS_CREATE" || -z "$XBPS_RINDEX" || -z "$XBPS_QUERY" ]]; then
-    echo "Could not find xbps-create, xbps-rindex and xbps-query in the static XBPS archive." >&2
-    exit 1
-fi
-chmod +x "$XBPS_CREATE" "$XBPS_RINDEX" "$XBPS_QUERY"
+
+for tool in xbps-create xbps-rindex xbps-query; do
+    source_tool="$(find "$WORK_DIR/xbps-static" \( -type f -o -type l \) -name "$tool" -print -quit)"
+    if [[ -z "$source_tool" ]]; then
+        echo "Could not find $tool in Void's static XBPS archive." >&2
+        exit 1
+    fi
+    chmod +x "$source_tool"
+    ln -sf "$source_tool" "$XDEB_BIN_DIR/$tool"
+done
+export PATH="$XDEB_BIN_DIR:$PATH"
 export XBPS_ARCH="$ARCH"
 
-# Fetch and validate the exact upstream Brave Origin DEB.
+# Fetch and verify the exact Brave Origin DEB selected by the official version
+# feed in the workflow.
+readonly DEB_FILE="$WORK_DIR/brave-origin.deb"
 curl --fail --silent --show-error --location --retry 3 \
-    "$DEB_URL" -o "$WORK_DIR/brave-origin.deb"
-package_name="$(dpkg-deb -f "$WORK_DIR/brave-origin.deb" Package)"
-package_version="$(dpkg-deb -f "$WORK_DIR/brave-origin.deb" Version)"
-package_arch="$(dpkg-deb -f "$WORK_DIR/brave-origin.deb" Architecture)"
-[[ "$package_name" == "brave-origin" ]] || {
+    "$DEB_URL" -o "$DEB_FILE"
+package_name="$(dpkg-deb -f "$DEB_FILE" Package)"
+package_version="$(dpkg-deb -f "$DEB_FILE" Version)"
+package_arch="$(dpkg-deb -f "$DEB_FILE" Architecture)"
+[[ "$package_name" == 'brave-origin' ]] || {
     echo "Unexpected DEB package name: $package_name" >&2; exit 1;
 }
 [[ "$package_version" == "$VERSION" ]] || {
@@ -75,84 +84,76 @@ package_arch="$(dpkg-deb -f "$WORK_DIR/brave-origin.deb" Architecture)"
     echo "Unexpected DEB architecture: $package_arch" >&2; exit 1;
 }
 
-dpkg-deb --extract "$WORK_DIR/brave-origin.deb" "$WORK_DIR/payload"
+# XDEB's default output location is XDEB_PKGROOT/binpkgs. Point its package
+# pool directly at the directory published by GitHub Pages.
+export XDEB_PKGROOT="$XDEB_ROOT"
+export XDEB_BINPKGS="$REPO_DIR"
+export XDEB_SHLIBS="$XDEB_ROOT/shlibs"
+export XDEB_WORKDIR="$XDEB_ROOT/workdir"
+export XDEB_DESTDIR="$XDEB_ROOT/destdir"
+export XDEB_DATADIR="$XDEB_ROOT/datadir"
 
+# The xdeb executable is a POSIX shell script published by xdeb-org.
+curl --fail --silent --show-error --location --retry 3 \
+    "$XDEB_URL" -o "$WORK_DIR/xdeb"
+chmod 0755 "$WORK_DIR/xdeb"
 
-# Validate the actual layout of the official Brave Origin DEB.
-BRAVE_DIR="$WORK_DIR/payload/opt/brave.com/brave-origin"
-STABLE_LAUNCHER="$WORK_DIR/payload/usr/bin/brave-origin-stable"
-
-[[ -x "$BRAVE_DIR/brave" ]] || {
-    echo "Missing Brave Origin browser binary." >&2
+# XDEB maps ELF SONAMEs through Void's current common/shlibs and emits proper
+# versioned dependencies. Add dependencies for helper commands which ELF
+# scanning cannot discover. XDEB reads these package metadata fields from the
+# environment; explicitly set MPL-2.0 because Debian control metadata may omit it.
+XDEB_LOG="$WORK_DIR/xdeb.log"
+if ! \
+    license='MPL-2.0' \
+    maintainer='Brave Origin Void packaging' \
+    short_desc='Brave Origin web browser' \
+    "$WORK_DIR/xdeb" \
+        -Sed \
+        --revision="$PACKAGE_REVISION" \
+        --deps='bash>=0 xdg-utils>=0' \
+        --post-extract="$POST_EXTRACT_HOOK" \
+        "$DEB_FILE" 2>&1 | tee "$XDEB_LOG"; then
+    echo 'XDEB failed to convert the Brave Origin DEB.' >&2
     exit 1
-}
+fi
 
-[[ -x "$BRAVE_DIR/brave-origin" ]] || {
-    echo "Missing Brave Origin launcher under /opt." >&2
+# XDEB currently warns and continues when a SONAME is absent from Void's
+# common/shlibs. Do not publish a package with silently missing ELF deps.
+if grep -Fq 'Unable to find dependency for ' "$XDEB_LOG"; then
+    echo 'ERROR: XDEB could not map one or more shared-library dependencies.' >&2
+    echo 'Inspect the XDEB log and add any valid missing runtime dependency explicitly.' >&2
     exit 1
-}
+fi
 
-[[ -f "$BRAVE_DIR/chrome-sandbox" ]] || {
-    echo "Missing chrome-sandbox." >&2
-    exit 1
-}
-
-[[ -e "$STABLE_LAUNCHER" || -L "$STABLE_LAUNCHER" ]] || {
-    echo "Missing upstream brave-origin-stable launcher." >&2
-    exit 1
-}
-
-# Provide the generic command expected by Void Linux users.
-mkdir -p "$WORK_DIR/payload/usr/bin"
-ln -sfn brave-origin-stable \
-    "$WORK_DIR/payload/usr/bin/brave-origin"
-
-
-# Package files must be root-owned. Ensure the Chromium sandbox retains its
-# required set-user-ID mode after extraction/repackaging.
-sudo chown -R root:root "$WORK_DIR/payload"
-sudo chmod 4755 "$WORK_DIR/payload/opt/brave.com/brave-origin/chrome-sandbox"
-
-# Create the XBPS package. xbps-create writes the archive to the current
-# directory; the DEB payload is copied as-is, preserving Brave's launcher,
-# desktop entry, icons, policies and bundled libraries.
-cd "$REPO_DIR"
-sudo "$XBPS_CREATE" \
-    --architecture "$ARCH" \
-    --pkgver "brave-origin-${VERSION}_1" \
-    --desc "Minimalist browser from Brave" \
-    --dependencies "$DEPENDS" \
-    --homepage "https://brave.com/origin/linux/" \
-    --license "MPL-2.0" \
-    --maintainer "Brave Origin Void packaging" \
-    "$WORK_DIR/payload"
-
-mapfile -t package_files < <(find "$REPO_DIR" -maxdepth 1 -type f -name 'brave-origin-*.xbps' -print)
+mapfile -t package_files < <(
+    find "$REPO_DIR" -maxdepth 1 -type f \
+        -name "brave-origin-${VERSION}_${PACKAGE_REVISION}.${ARCH}.xbps" -print
+)
 if [[ "${#package_files[@]}" -ne 1 ]]; then
-    echo "Expected one brave-origin XBPS archive, found ${#package_files[@]}." >&2
+    echo "Expected one XDEB package, found ${#package_files[@]} in $REPO_DIR." >&2
+    find "$REPO_DIR" -maxdepth 1 -type f -printf '%f\n' >&2
     exit 1
 fi
 package_file="${package_files[0]}"
 
-# Return the package archive to the Actions user for indexing and publishing.
-sudo chown "$(id -u):$(id -g)" "$package_file"
+# XDEB has already registered the package with xbps-rindex. Now sign the
+# repository metadata and the package using the same long-lived RSA key.
+xbps-rindex --privkey "$KEY_FILE" --sign --signedby "$SIGNEDBY" "$REPO_DIR"
+xbps-rindex --privkey "$KEY_FILE" --sign-pkg "$package_file"
 
-# Register the package first so the repository has an index. Then initialize
-# its signing metadata and create the package's detached signature. XBPS keeps
-# package signatures separately from the .xbps archive.
-"$XBPS_RINDEX" --add "$package_file"
-"$XBPS_RINDEX" --privkey "$KEY_FILE" --sign --signedby "$SIGNEDBY" "$REPO_DIR"
-"$XBPS_RINDEX" --privkey "$KEY_FILE" --sign-pkg "$package_file"
+# Show the automatically resolved dependency metadata in the Actions log.
+xbps-query --repository="$REPO_DIR" --property=depends "brave-origin-${VERSION}_${PACKAGE_REVISION}" \
+    | tee "$WORK_DIR/resolved-dependencies.txt"
 
-# Publish the exact version and the repository signing-key fingerprint so a
-# first-time client can compare the prompt's fingerprint before trusting it.
+# Publish the upstream version (for the existing workflow's release check) and
+# the XBPS public-key fingerprint details. No private signing material is copied.
 printf '%s\n' "$VERSION" > "$SITE_DIR/version.txt"
-"$XBPS_QUERY" --repository="$REPO_DIR" -vL > "$SITE_DIR/repo-key.txt"
-
-# Expose the public key details in the Actions log/summary for first-install
-# fingerprint verification. This contains no private signing material.
-echo "### XBPS repository signing key" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+xbps-query --repository="$REPO_DIR" -vL > "$SITE_DIR/repo-key.txt"
+echo '### XBPS repository signing key' >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 cat "$SITE_DIR/repo-key.txt" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+echo '### Automatically resolved runtime dependencies' >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+cat "$WORK_DIR/resolved-dependencies.txt" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
 cat > "$SITE_DIR/index.html" <<HTML
 <!doctype html>
@@ -165,6 +166,7 @@ cat > "$SITE_DIR/index.html" <<HTML
 <body>
   <h1>Brave Origin for Void Linux</h1>
   <p>Current upstream release: <strong>${VERSION}</strong></p>
+  <p>XBPS package revision: <strong>${PACKAGE_REVISION}</strong></p>
   <p>XBPS repository: <a href="repo/">repo/</a></p>
   <p>Repository key details: <a href="repo-key.txt">repo-key.txt</a></p>
   <p>Package source: <a href="https://brave.com/origin/linux/">official Brave Origin Linux releases</a>.</p>
@@ -173,9 +175,7 @@ cat > "$SITE_DIR/index.html" <<HTML
 HTML
 
 touch "$SITE_DIR/.nojekyll"
-
-# Do not leave signing material in the publish tree or as an Actions artifact.
 rm -f "$KEY_FILE"
 
-echo "Built Brave Origin ${VERSION} for ${ARCH}."
+echo "Built Brave Origin ${VERSION}_${PACKAGE_REVISION} for ${ARCH} with XDEB."
 echo "XBPS repository: $REPO_DIR"
