@@ -176,7 +176,7 @@ echo "Building ${PACKAGE_VERSION} for ${TARGET_ARCH}..."
     long_desc='Brave Origin web browser, repackaged from the official Debian release for Void Linux.' \
     "$XDEB_BIN" \
         -SedF \
-        --arch="$TARGET_ARCH" \
+        --arch="$DEB_ARCH" \
         --revision="$PACKAGE_REVISION" \
         --deps='bash>=0 coreutils>=0 xdg-utils>=0' \
         --not-deps='musl' \
