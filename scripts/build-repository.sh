@@ -14,7 +14,7 @@ readonly DEB_ARCH='amd64'
 readonly PACKAGE_REVISION='2' # Bump from _1 to _2 for the XDEB packaging migration.
 readonly DEB_URL="https://github.com/brave/brave-browser/releases/download/v${VERSION}/brave-origin_${VERSION}_${DEB_ARCH}.deb"
 readonly XBPS_STATIC_URL='https://repo-default.voidlinux.org/static/xbps-static-latest.x86_64-musl.tar.xz'
-readonly XDEB_URL='https://github.com/xdeb-org/xdeb/releases/latest/download/xdeb'
+readonly XDEB_URL='https://raw.githubusercontent.com/xdeb-org/xdeb/master/xdeb'
 readonly SIGNEDBY="${XBPS_SIGNEDBY:-Brave Origin Void repository}"
 readonly ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly SITE_DIR="$ROOT_DIR/site"
@@ -97,6 +97,11 @@ export XDEB_DATADIR="$XDEB_ROOT/datadir"
 curl --fail --silent --show-error --location --retry 3 \
     "$XDEB_URL" -o "$WORK_DIR/xdeb"
 chmod 0755 "$WORK_DIR/xdeb"
+
+if ! "$WORK_DIR/xdeb" --help 2>&1 | grep -Fq -- '--post-extract'; then
+    echo "ERROR: Downloaded XDEB does not support --post-extract." >&2
+    exit 1
+fi
 
 # XDEB maps ELF SONAMEs through Void's current common/shlibs and emits proper
 # versioned dependencies. Add dependencies for helper commands which ELF
