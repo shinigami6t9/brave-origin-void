@@ -69,6 +69,7 @@ jobs:
       - name: Sign package and prepare the Pages repository tree
         shell: bash
         env:
+          name: xbps-publish
           XBPS_PRIVATE_KEY_B64: ${{ secrets.XBPS_PRIVATE_KEY_B64 }}
         run: bash scripts/deploy-repository.sh
 
