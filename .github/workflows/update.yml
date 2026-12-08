@@ -1,9 +1,11 @@
+
 name: Update Brave Origin XBPS repository
 
 on:
   schedule:
-    # Brave release checks. GitHub may delay scheduled workflows during busy periods.
+    # Check Brave Origin every six hours.
     - cron: '17 */6 * * *'
+
   workflow_dispatch:
     inputs:
       force:
@@ -20,22 +22,33 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Bump this when changing packaging behavior without an upstream Brave release.
-  # The new _revision makes XBPS recognize the resulting package as an upgrade.
+  # Increase this when changing packaging behavior without a Brave release.
   PACKAGE_REVISION: '2'
   XBPS_SIGNEDBY: Brave Origin Void repository
 
+  # Official Void static XBPS tools (build utilities only).
+  XBPS_STATIC_URL: https://repo-default.voidlinux.org/static/xbps-static-latest.x86_64-musl.tar.xz
+
 jobs:
+
+  # ============================================================
+  # JOB 1: CHECK FOR UPSTREAM UPDATES
+  # ============================================================
+
   check-release:
+    name: Check Brave Origin release
+
     runs-on: ubuntu-24.04
+
     outputs:
       update_available: ${{ steps.check.outputs.update_available }}
       version: ${{ steps.check.outputs.version }}
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Check Brave Origin release and published package version
+      - name: Check Brave Origin release
         id: check
         shell: bash
         env:
@@ -43,12 +56,24 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: bash scripts/check-update.sh
 
-  build-and-prepare-repository:
+
+  # ============================================================
+  # JOB 2: BUILD UNSIGNED XBPS PACKAGE
+  # No signing key or publishing permissions.
+  # ============================================================
+
+  build-package:
+    name: Build Brave Origin XBPS package
+
     needs: check-release
+
     if: needs.check-release.outputs.update_available == 'true'
+
     runs-on: ubuntu-24.04
+
     permissions:
       contents: read
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -66,10 +91,192 @@ jobs:
           VERSION: ${{ needs.check-release.outputs.version }}
         run: bash scripts/build-package.sh "$VERSION"
 
-      - name: Sign package and prepare the Pages repository tree
+      - name: Prepare unsigned build artifact
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          BUILD_ROOT=".build/brave-origin"
+          BINPKG_DIR="$BUILD_ROOT/xdeb-root/binpkgs"
+
+          HANDOFF_ROOT="$RUNNER_TEMP/brave-origin-handoff"
+          ARCHIVE="$RUNNER_TEMP/brave-origin-build.tar.gz"
+
+          # Find the generated XBPS package.
+          mapfile -t packages < <(
+            find "$BINPKG_DIR" \
+              -maxdepth 1 \
+              -type f \
+              -name 'brave-origin-*.x86_64.xbps' \
+              -print
+          )
+
+          if [[ "${#packages[@]}" -ne 1 ]]; then
+            echo "Expected exactly one XBPS package; found ${#packages[@]}."
+            exit 1
+          fi
+
+          # Validate metadata required by the signing stage.
+          for file in \
+            version.txt \
+            package-version.txt \
+            build-manifest.txt
+          do
+            if [[ ! -s "$BUILD_ROOT/$file" ]]; then
+              echo "Missing build metadata: $BUILD_ROOT/$file"
+              exit 1
+            fi
+          done
+
+          # Create a minimal handoff.
+          # Do not transfer XDEB or the builder's toolchain to the signing job.
+          rm -rf "$HANDOFF_ROOT"
+          mkdir -p \
+            "$HANDOFF_ROOT/brave-origin/xdeb-root/binpkgs"
+
+          cp -- "${packages[0]}" \
+            "$HANDOFF_ROOT/brave-origin/xdeb-root/binpkgs/"
+
+          cp -- \
+            "$BUILD_ROOT/version.txt" \
+            "$BUILD_ROOT/package-version.txt" \
+            "$BUILD_ROOT/build-manifest.txt" \
+            "$HANDOFF_ROOT/brave-origin/"
+
+          # Tar preserves the package and its file metadata.
+          tar -czf "$ARCHIVE" \
+            -C "$HANDOFF_ROOT" \
+            brave-origin
+
+          echo "Unsigned package handoff prepared:"
+          ls -lh "$ARCHIVE"
+
+      - name: Upload unsigned build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: brave-origin-build
+          path: ${{ runner.temp }}/brave-origin-build.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+
+  # ============================================================
+  # JOB 3: SIGN PACKAGE AND PREPARE XBPS REPOSITORY
+  # This is the ONLY job with access to the signing environment.
+  # ============================================================
+
+  sign-and-prepare:
+    name: Sign package and prepare repository
+
+    needs:
+      - check-release
+      - build-package
+
+    if: needs.check-release.outputs.update_available == 'true'
+
+    runs-on: ubuntu-24.04
+
+    environment:
+      name: xbps-publish
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Download unsigned build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: brave-origin-build
+          path: ${{ runner.temp }}/brave-origin-build
+
+      - name: Restore unsigned build
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          ARCHIVE="$RUNNER_TEMP/brave-origin-build/brave-origin-build.tar.gz"
+
+          test -s "$ARCHIVE"
+
+          mkdir -p "$GITHUB_WORKSPACE/.build"
+
+          tar -xzf "$ARCHIVE" \
+            -C "$GITHUB_WORKSPACE/.build"
+
+          BUILD_ROOT=".build/brave-origin"
+
+          test -s "$BUILD_ROOT/version.txt"
+          test -s "$BUILD_ROOT/package-version.txt"
+          test -s "$BUILD_ROOT/build-manifest.txt"
+
+          find "$BUILD_ROOT/xdeb-root/binpkgs" \
+            -maxdepth 1 \
+            -type f \
+            -name 'brave-origin-*.x86_64.xbps'
+
+      - name: Install signing utilities
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            curl tar xz-utils openssl coreutils findutils grep
+
+      - name: Download fresh official Void XBPS signing tools
         shell: bash
         env:
-          name: xbps-publish
+          XBPS_STATIC_URL: ${{ env.XBPS_STATIC_URL }}
+        run: |
+          set -Eeuo pipefail
+
+          BUILD_ROOT="$GITHUB_WORKSPACE/.build/brave-origin"
+          STATIC_DIR="$BUILD_ROOT/toolchain/xbps-static"
+          ARCHIVE="$RUNNER_TEMP/xbps-static.tar.xz"
+
+          mkdir -p "$STATIC_DIR"
+
+          curl \
+            --fail \
+            --silent \
+            --show-error \
+            --location \
+            --retry 3 \
+            "$XBPS_STATIC_URL" \
+            -o "$ARCHIVE"
+
+          tar -xJf "$ARCHIVE" -C "$STATIC_DIR"
+
+          XBPS_RINDEX="$(
+            find "$STATIC_DIR" \
+              \( -type f -o -type l \) \
+              -name xbps-rindex \
+              -print -quit
+          )"
+
+          XBPS_QUERY="$(
+            find "$STATIC_DIR" \
+              \( -type f -o -type l \) \
+              -name xbps-query \
+              -print -quit
+          )"
+
+          if [[ -z "$XBPS_RINDEX" || -z "$XBPS_QUERY" ]]; then
+            echo "Missing required static XBPS tools."
+            exit 1
+          fi
+
+          echo "Verified signing tools:"
+          echo "$XBPS_RINDEX"
+          echo "$XBPS_QUERY"
+
+          rm -f "$ARCHIVE"
+
+      - name: Sign package and prepare Pages repository
+        shell: bash
+        env:
           XBPS_PRIVATE_KEY_B64: ${{ secrets.XBPS_PRIVATE_KEY_B64 }}
         run: bash scripts/deploy-repository.sh
 
@@ -79,19 +286,32 @@ jobs:
           path: ./site
           include-hidden-files: true
 
+
+  # ============================================================
+  # JOB 4: DEPLOY SIGNED REPOSITORY TO GITHUB PAGES
+  # No signing key required here.
+  # ============================================================
+
   deploy-pages:
+    name: Deploy XBPS repository to GitHub Pages
+
     needs:
       - check-release
-      - build-and-prepare-repository
+      - sign-and-prepare
+
     if: needs.check-release.outputs.update_available == 'true'
+
     runs-on: ubuntu-24.04
+
     permissions:
       pages: write
       id-token: write
+
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+
     steps:
-      - name: Publish XBPS repository to GitHub Pages
+      - name: Deploy signed XBPS repository
         id: deployment
         uses: actions/deploy-pages@v5
